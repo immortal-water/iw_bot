@@ -2,29 +2,50 @@ import dataclasses
 import uvicorn
 import threading, queue
 import json
+import asyncio
+import uuid
+import datetime
+from pathlib import Path
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from dotenv import dotenv_values
-from typing import Literal
+from typing import Literal, ClassVar, Any
+from contextlib import contextmanager
 
-config = dotenv_values('.env')
-ws_path: str = config.get('ws_path') or '/onebot/v11/ws'
-host: str = config.get('host') or '127.0.0.1'
-port: int = int(config.get('port') or '8080')
+# 配置区
+env: dict[str, str | None] = dotenv_values('.env')              # 配置
+ws_path: str = env.get('ws_path') or '/onebot/v11/ws'                   # 端口路径
+host: str = env.get('host') or '127.0.0.1'                              # 监听 IP
+port: int = int(env.get('port') or 8080)                              # 监听端口
+test_group: int = int(env.get('test_group') or 0)                     # 测试群号
+owner_id: int = int(env.get('owner_id') or 0)                         # 超级管理员
+plg_cfg_path: Path = Path(env.get('plg_cfg_path') or './plugins')       # 插件配置文件路径
+logs_path: Path = Path(env.get('logs_path') or './log.txt')             # 输出日志文件路径
 
+plg_cfg_path.mkdir(parents = True, exist_ok = True)
+logs_path.parent.mkdir(parents = True, exist_ok = True)
+
+# 运行时确定
+self_id: int = 0                                                            # bot qq 号
+wes: WebSocket | None = None                                                # 连接实例
+loop: asyncio.AbstractEventLoop | None = None                               # 实例协程 loop
+pending: dict[str, asyncio.Future] = {}                                     # api 响应字典
+log_lock = threading.Lock()                                       # 日志文件锁
+
+# 类区
 @dataclasses.dataclass
-class msg:
+class Msg:
     """
         框架处理消息类:
             Type: info: 日志, warn: 警告, error: 错误, event: 事件, cmd: 命令
             Des: 描述
-            data: 携带数据
+            Data: 携带数据
     """
     Type: Literal['info', 'warn', 'error', 'event', 'cmd']
     Des: str = ''
-    Data: dict | None = None
+    Data: Any = None
 
 @dataclasses.dataclass
-class cmd:
+class Cmd:
     """
         命令类:
             Type: op: 管理员, user: 普通用户, cmd: 控制台
@@ -34,42 +55,244 @@ class cmd:
     Type: Literal['op', 'user', 'cmd']
     User_id: int
     Args: list[str]
+    Data: Any = None
+    CONSOLE_USER_ID: ClassVar[int] = 0
 
+# 工具函数区
+msg_queue: queue.Queue[Msg | None] = queue.Queue(1024)
+def print_log(s: str, print_to_stdout: bool = False, print_to_log: bool = True):
+    """日志输出"""
+    if print_to_stdout:
+        print(s)
+    if print_to_log:
+        with log_lock:
+            with logs_path.open('a', encoding = 'utf-8') as f:
+                f.write(s)
+                f.write('\n')
 
-msg_queue: queue.Queue[msg | None] = queue.Queue(25565)
+def put_msg(msg: Msg | None = None):
+    """消息入队"""
+    log = []
+    try:
+        msg_queue.put_nowait(msg)
+        if msg:
+            log.append(f'[put_msg] <{msg.Type}> {msg.Des}:')
+            try:
+                if msg.Data:
+                    log.append(json.dumps(msg.Data, ensure_ascii = False, indent = 4, default = dataclasses.asdict))
+            except json.JSONDecodeError as e:
+                log.append(f'json 解析失败 {e}')
+        else:
+            log.append('[put_msg] <None>')
+        print_log('\n'.join(log))
+    except queue.Full:
+        if msg:
+            log.append(f'[lost_msg] <{msg.Type}> {msg.Des}:')
+            try:
+                if msg.Data:
+                    log.append(json.dumps(msg.Data, ensure_ascii = False, indent = 4, default = dataclasses.asdict))
+            except json.JSONDecodeError as e:
+                log.append(f'json 解析失败 {e}')
+        else:
+            log.append('[lost_msg] <None>')
+        print_log('\n'.join(log), True)
 
+@contextmanager
+def get_msg():
+    """消息出队"""
+    msg = msg_queue.get()
+    if msg:
+        print_log(f'[get_msg] <{msg.Type}> {msg.Des}:')
+        try:
+            if msg.Data:
+                print_log(json.dumps(msg.Data, ensure_ascii = False, indent = 4, default = dataclasses.asdict))
+        except json.JSONDecodeError as e:
+            print_log(f'json 解析失败 {e}', True)
+    else:
+        print_log('[get_msg] <None>')
+    try:
+        yield msg
+    finally:
+        msg_queue.task_done()
+
+async def call_api(api_name: str, **data) -> dict:
+    """发送 API 请求并等待响应。"""
+    if wes is None:
+        raise RuntimeError('WebSocket 未连接')
+    echo = uuid.uuid4().hex
+    payload = {
+        'action': api_name,
+        'params': data,
+        'echo': echo
+    }
+    loop = asyncio.get_running_loop()
+    fut = loop.create_future()
+    pending[echo] = fut
+    await wes.send_text(json.dumps(payload, ensure_ascii = False))
+    print_log(f"[call_api] <{echo} 发送> {payload}", True)
+    try:
+        return await asyncio.wait_for(fut, timeout = 10)
+    except asyncio.TimeoutError:
+        raise TimeoutError(f"call_api 超时: {api_name}")
+    finally:
+        pending.pop(echo, None)
+
+async def print_log_to_test_group(s: str):
+    """打印日志到测试群"""
+    if test_group:
+        await call_api(
+            'send_group_msg',
+            group_id = test_group,
+            message = [
+                {
+                    'type': 'text',
+                    'data': {
+                        'text': s
+                    }
+                }
+            ]
+        )
+
+def run_sync(func, **data) -> dict:
+    """从同步代码调用函数"""
+    if loop is None:
+        raise RuntimeError('事件循环尚未启动')
+    fut = asyncio.run_coroutine_threadsafe(func(**data), loop)
+    return fut.result(timeout = 15)
+
+# 初始化
 def start_server():
+    """连接 bot 并收包"""
     app = FastAPI()
     @app.websocket(ws_path)
     async def websocket_endpoint(websocket: WebSocket):
         await websocket.accept()
+        global wes, loop
+        wes = websocket
+        loop = asyncio.get_running_loop()
         try:
             while True:
-                data = await websocket.receive_text()
-                msg_queue.put(msg('event', '收到事件', json.loads(data)))
+                raw = await websocket.receive_text()
+                try:
+                    data = json.loads(raw)
+                except json.JSONDecodeError as e:
+                    put_msg(Msg('warn', f'JSON 解析失败: {e}', {'raw': raw[:500]}))
+                    continue
+                echo = data.get('echo')
+                if echo and echo in pending:
+                    fut = pending[echo]
+                    if not fut.done():
+                        fut.set_result(data)
+                        print_log(f"[call_api] <{echo} 接收> {data}", True)
+                else:
+                    put_msg(Msg('event', '收到事件', data))
         except WebSocketDisconnect:
-            msg_queue.put(msg('error', '断开连接'))
+            put_msg(Msg('error', '断开连接'))
         except Exception as e:
-            msg_queue.put(msg('error', f'发生错误: {e}'))
-    uvicorn.run(app, host = host, port = port)
+            put_msg(Msg('error', f'发生错误: {e}'))
+        finally:
+            wes = None
+            for fut in pending.values():
+                if not fut.done():
+                    fut.set_exception(ConnectionError('WebSocket 已断开'))
+            pending.clear()
+    server = uvicorn.Server(uvicorn.Config(app, host = host, port = port))
+    asyncio.run(server.serve())
 threading.Thread(target = start_server, daemon = True).start()
 
 def cmd_input():
+    """监听控制台输入"""
     while True:
         try:
             line = input()
+            if not line:
+                continue
         except EOFError:
-            msg_queue.put(None)
             break
+        if line.startswith('!!'):
+            line = line[2:]
         args = line.split()
-        data = dataclasses.asdict(cmd('cmd', 0, args))
-        msg_queue.put(msg('cmd', '控制台命令', data))
+        put_msg(Msg('cmd', '控制台命令', Cmd('cmd', Cmd.CONSOLE_USER_ID, args)))
 threading.Thread(target = cmd_input, daemon = True).start()
 
+# 命令处理
+def _stop(msg: Msg):
+    """结束 bot"""
+    try:
+        run_sync(print_log_to_test_group, s = '[status] bot 正在结束运行')
+    except Exception as e:
+        print_log(f'[_stop] 通知测试群失败: {e}', True)
+    put_msg()
+
+def _help(msg: Msg):
+    """显示提示信息"""
+
+cmd_funcs = {
+    'op': {
+        '': _help,
+        'stop': _stop
+    },
+    'user': {},
+    'cmd': {
+        '': _help,
+        'stop': _stop
+    }
+}
+
+# 主线程
+last_log_time = 0
 while True:
-    item = msg_queue.get()
-    if item is None:
-        msg_queue.task_done()
-        break
-    print(f'[{item.Type}] {item.Des}:\n{'' if item.Data is None else json.dumps(item.Data, ensure_ascii = False, indent = 4)}')
-    msg_queue.task_done()
+    try:
+        with get_msg() as msg:
+            if msg is None or msg.Type == 'error':
+                break
+            if msg.Type == 'cmd':
+                if not isinstance(msg.Data, Cmd):
+                    continue
+                if not msg.Data.Args:
+                    msg.Data.Args.append('')
+                funcs = cmd_funcs.get(msg.Data.Type)
+                if not funcs:
+                    continue
+                handler = funcs.get(msg.Data.Args[0])
+                if handler: # 管理端命令
+                    try:
+                        handler(msg)
+                    except Exception as e:
+                        put_msg(Msg('warn', f'命令 "{msg.Data.Args[0]}" 执行异常: {e}'))
+                # 插件命令
+                continue
+
+            if msg.Type == 'event': # 事件分发
+                if not isinstance(msg.Data, dict):
+                    continue
+                run_time = msg.Data.get('time')
+                if not isinstance(run_time, int):
+                    continue
+                run_self_id = msg.Data.get('self_id')
+                if not isinstance(run_self_id, int):
+                    continue
+                post_type = msg.Data.get('post_type')
+                if not isinstance(post_type, str):
+                    continue
+                if self_id == 0:
+                    self_id = run_self_id
+                if post_type == 'meta_event':
+                    if msg.Data.get('meta_event_type') == 'lifecycle' and msg.Data.get('sub_type') == 'enable':
+                        last_log_time = run_time
+                        run_sync(print_log_to_test_group, s = '[status] bot 准备就绪')
+                    if msg.Data.get('meta_event_type') == 'heartbeat' and run_time - last_log_time > 1800:
+                        last_log_time = run_time
+                        run_sync(print_log_to_test_group, s = '[status] bot 正常运行')
+                    continue
+
+                continue
+
+            log = f'[{msg.Type}] {msg.Des}:'
+            try:
+                log += json.dumps(msg.Data, ensure_ascii = False, indent = 4, default = dataclasses.asdict)
+            except:
+                log += '{}'
+            run_sync(print_log_to_test_group, s = log)
+    except Exception as e:
+        print_log(f'[warn] 未知错误: {e}', True)
