@@ -7,6 +7,7 @@ import uuid
 import datetime
 from pathlib import Path
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 from dotenv import dotenv_values
 from typing import Literal, ClassVar, Any
 from contextlib import contextmanager
@@ -14,6 +15,7 @@ from contextlib import contextmanager
 # 配置区
 env: dict[str, str | None] = dotenv_values('.env')              # 配置
 ws_path: str = env.get('ws_path') or '/onebot/v11/ws'                   # 端口路径
+api_path: str = env.get('api_path') or '/call_api'                      # 外部程序调用路径
 host: str = env.get('host') or '127.0.0.1'                              # 监听 IP
 port: int = int(env.get('port') or 8080)                              # 监听端口
 test_group: int = int(env.get('test_group') or 0)                     # 测试群号
@@ -35,10 +37,10 @@ log_lock = threading.Lock()                                       # 日志文件
 @dataclasses.dataclass
 class Msg:
     """
-        框架处理消息类:
-            Type: info: 日志, warn: 警告, error: 错误, event: 事件, cmd: 命令
-            Des: 描述
-            Data: 携带数据
+    框架处理消息类:
+        Type: info: 日志, warn: 警告, error: 错误, event: 事件, cmd: 命令
+        Des: 描述
+        Data: 携带数据
     """
     Type: Literal['info', 'warn', 'error', 'event', 'cmd']
     Des: str = ''
@@ -47,10 +49,10 @@ class Msg:
 @dataclasses.dataclass
 class Cmd:
     """
-        命令类:
-            Type: op: 管理员, user: 普通用户, cmd: 控制台
-            user_id: 发起人 id
-            args: 命令参数
+    命令类:
+        Type: op: 管理员, user: 普通用户, cmd: 控制台
+        user_id: 发起人 id
+        args: 命令参数
     """
     Type: Literal['op', 'user', 'cmd']
     User_id: int
@@ -166,6 +168,9 @@ def start_server():
     app = FastAPI()
     @app.websocket(ws_path)
     async def websocket_endpoint(websocket: WebSocket):
+        """
+        连接 bot
+        """
         await websocket.accept()
         global wes, loop
         wes = websocket
@@ -196,6 +201,35 @@ def start_server():
                 if not fut.done():
                     fut.set_exception(ConnectionError('WebSocket 已断开'))
             pending.clear()
+    @app.post(api_path)
+    async def http_call_api(body: dict):
+        """
+        外部程序通过 HTTP POST 调用 call_api。
+        body 格式:
+        {
+            "api_name": "api_name",
+            "data": {
+                "arg1": "...",
+                ...
+            }
+        }
+        """
+        print_log(f'[http_call_api] 收到 body: {body}', True)
+        api_name = body.get('api_name')
+        data = body.get('data') or {}
+        if not isinstance(api_name, str) or not api_name:
+            return JSONResponse({'status': 'failed', 'retcode': -1, 'message': 'api_name 必须是非空字符串'}, status_code = 400)
+        if not isinstance(data, dict):
+            return JSONResponse({'status': 'failed', 'retcode': -1, 'message': 'data 必须是字典'}, status_code = 400)
+        if wes is None:
+            return JSONResponse({'status': 'failed', 'retcode': -1, 'message': 'WebSocket 未连接'}, status_code = 503)
+        try:
+            res = await call_api(api_name, **data)
+            return res
+        except TimeoutError as e:
+            return JSONResponse({'status': 'failed', 'retcode': -1, 'message': str(e)}, status_code = 504)
+        except Exception as e:
+            return JSONResponse({'status': 'failed', 'retcode': -1, 'message': str(e)}, status_code = 500)
     server = uvicorn.Server(uvicorn.Config(app, host = host, port = port))
     asyncio.run(server.serve())
 threading.Thread(target = start_server, daemon = True).start()
