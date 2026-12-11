@@ -9,29 +9,31 @@ from pathlib import Path
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from dotenv import dotenv_values
-from typing import Literal, ClassVar, Any
+from typing import Iterable, Literal, ClassVar, Any
 from contextlib import contextmanager
 
 # 配置区
-env: dict[str, str | None] = dotenv_values('.env')              # 配置
-ws_path: str = env.get('ws_path') or '/onebot/v11/ws'                   # 端口路径
-api_path: str = env.get('api_path') or '/call_api'                      # 外部程序调用路径
-host: str = env.get('host') or '127.0.0.1'                              # 监听 IP
-port: int = int(env.get('port') or 8080)                              # 监听端口
-test_group: int = int(env.get('test_group') or 0)                     # 测试群号
-owner_id: int = int(env.get('owner_id') or 0)                         # 超级管理员
-plg_cfg_path: Path = Path(env.get('plg_cfg_path') or './plugins')       # 插件配置文件路径
-logs_path: Path = Path(env.get('logs_path') or './log.txt')             # 输出日志文件路径
+env: dict[str, str | None] = dotenv_values('.env')                  # 配置
+ws_path: str = env.get('ws_path') or '/onebot/v11/ws'                       # 端口路径
+api_path: str = env.get('api_path') or '/call_api'                          # 外部程序调用路径
+host: str = env.get('host') or '127.0.0.1'                                  # 监听 IP
+port: int = int(env.get('port') or 8080)                                  # 监听端口
+test_group: int = int(env.get('test_group') or 0)                         # 测试群号
+owner_id: int = int(env.get('owner_id') or 0)                             # 超级管理员
+plg_cfg_path: Path = Path(env.get('plg_cfg_path') or './plugins.config')    # 插件配置文件路径
+plg_run_path: Path = Path(env.get('plg_run_path') or './running')           # 插件运行路径
+logs_path: Path = Path(env.get('logs_path') or './log.txt')                 # 输出日志文件路径
 
-plg_cfg_path.mkdir(parents = True, exist_ok = True)
+plg_cfg_path.parent.mkdir(parents = True, exist_ok = True)
+plg_run_path.mkdir(parents = True, exist_ok = True)
 logs_path.parent.mkdir(parents = True, exist_ok = True)
 
 # 运行时确定
-self_id: int = 0                                                            # bot qq 号
-wes: WebSocket | None = None                                                # 连接实例
-loop: asyncio.AbstractEventLoop | None = None                               # 实例协程 loop
-pending: dict[str, asyncio.Future] = {}                                     # api 响应字典
-log_lock = threading.Lock()                                       # 日志文件锁
+self_id: int = 0                                                                # bot qq 号
+wes: WebSocket | None = None                                                    # 连接实例
+loop: asyncio.AbstractEventLoop | None = None                                   # 实例协程 loop
+pending: dict[str, asyncio.Future] = {}                                         # api 响应字典
+log_lock = threading.Lock()                                           # 日志文件锁
 
 # 类区
 @dataclasses.dataclass
@@ -59,6 +61,70 @@ class Cmd:
     Args: list[str]
     Data: Any = None
     CONSOLE_USER_ID: ClassVar[int] = 0
+
+class Matcher(dict):
+    def __init__(self, _dict: dict):
+        def format(_dict):
+            if not isinstance(_dict, dict):
+                return None
+            def fmt_key_limit(_dict):
+                if not isinstance(_dict, dict):
+                    return {}
+                return {
+                    k: tuple(
+                        x
+                        for x in (v if isinstance(v, list) else (v,))
+                    )
+                    for k, v in _dict.items()
+                }
+            def fmt_plain_limit(_dict):
+                if not isinstance(_dict, dict):
+                    return None
+                return {
+                    'sub': tuple()
+                        if not isinstance(_dict.get('sub'), list)
+                        else tuple(x for x in _dict['sub'] if isinstance(x, str)),
+                    'ful': tuple()
+                        if not isinstance(_dict.get('ful'), list)
+                        else tuple(x for x in _dict['ful'] if isinstance(x, str)),
+                }
+            return {
+                'key_limit': fmt_key_limit(_dict.get('key_limit')),
+                'plain_limit': fmt_plain_limit(_dict.get('plain_limit')),
+            }
+        super().__init__({
+            post_type: format(_dict.get(post_type))
+            for post_type in ('message', 'notice', 'request')
+        })
+
+class Event(dict):
+    def __init__(self, _dict: dict):
+        super().__init__(_dict)
+        if 'message' in self:
+            plain_message = [i for i in self['message'] if i['type'] == 'text']
+            self['plaintext'] = ''.join(i['data']['text'] for i in plain_message)
+
+def match(mat: Matcher, event: Event) -> bool:
+    """
+    检查事件是否匹配适配器
+    """
+    if not mat.get(event.get('post_type')):
+        return False
+    ls = mat[event['post_type']]
+    key_limit: dict[str, tuple] = ls['key_limit']
+    if any(event.get(k) not in v for k, v in key_limit.items()):
+        return False
+    plain_limit = ls['plain_limit']
+    if not plain_limit:
+        return True
+    if 'plaintext' not in event:
+        return False
+    plain: str = event['plaintext']
+    sub: tuple[str] = plain_limit['sub']
+    ful: tuple[str] = plain_limit['ful']
+    if plain in ful or any(i in plain for i in sub):
+        return True
+    return False
 
 # 工具函数区
 msg_queue: queue.Queue[Msg | None] = queue.Queue(1024)
@@ -190,7 +256,7 @@ def start_server():
                         fut.set_result(data)
                         print_log(f"[call_api] <{echo} 接收> {data}", True)
                 else:
-                    put_msg(Msg('event', '收到事件', data))
+                    put_msg(Msg('event', '收到事件', Event(data)))
         except WebSocketDisconnect:
             put_msg(Msg('error', '断开连接'))
         except Exception as e:
